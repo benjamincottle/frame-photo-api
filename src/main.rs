@@ -13,12 +13,17 @@
 //! * `CORS_ALLOW_ORIGIN`          emit CORS headers for this origin; off by default
 //! * `TRUST_X_FORWARDED_FOR`      `1`/`true` to take the client address for logs
 //!   and telemetry from X-Forwarded-For; only enable behind a proxy you control
+//! * `SANTA_HATS`                 `december` (default) draws a Santa hat on every
+//!   head stored with a photo during December in the local time zone (`TZ`);
+//!   `always` or `never` override the calendar
 //!
 //! `API_KEY` and `POSTGRES_CONNECTION_STRING` may instead be supplied as
 //! `API_KEY_FILE` / `POSTGRES_CONNECTION_STRING_FILE`, naming a file (such as a
 //! Docker secret) that holds the value; a trailing newline is ignored.
 
-use postgres::{Client, Config as PgConfig, NoTls};
+mod hat;
+
+use postgres::{Client, Config as PgConfig, NoTls, types::Json};
 use serde::Deserialize;
 use std::{
     env, fs,
@@ -106,6 +111,37 @@ struct Config {
     bind_addr: String,
     cors_allow_origin: Option<String>,
     trust_x_forwarded_for: bool,
+    santa_hats: HatSchedule,
+}
+
+/// When to draw hats on the heads stored with each photo.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum HatSchedule {
+    December,
+    Always,
+    Never,
+}
+
+impl HatSchedule {
+    fn parse(value: Option<&str>) -> Result<HatSchedule, String> {
+        match value.map(str::to_ascii_lowercase).as_deref() {
+            None | Some("") | Some("december") => Ok(HatSchedule::December),
+            Some("always") => Ok(HatSchedule::Always),
+            Some("never") => Ok(HatSchedule::Never),
+            Some(other) => Err(format!(
+                "SANTA_HATS must be december, always or never, not {}",
+                log_safe(other)
+            )),
+        }
+    }
+
+    fn active(self) -> bool {
+        match self {
+            HatSchedule::December => jiff::ZonedDateTime::now().month() == 12,
+            HatSchedule::Always => true,
+            HatSchedule::Never => false,
+        }
+    }
 }
 
 impl Config {
@@ -150,12 +186,15 @@ impl Config {
             Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes")
         );
 
+        let santa_hats = HatSchedule::parse(env::var("SANTA_HATS").ok().as_deref())?;
+
         Ok(Config {
             api_key: api_key.into_bytes(),
             database,
             bind_addr,
             cors_allow_origin,
             trust_x_forwarded_for,
+            santa_hats,
         })
     }
 }
@@ -273,6 +312,8 @@ struct AlbumRecord {
     item_id: String,
     portrait: bool,
     data: Vec<u8>,
+    /// Heads found when the photo was added; hats go on these in December.
+    heads: Vec<hat::Head>,
 }
 
 /// Serialises photo selection across the worker threads.
@@ -320,7 +361,7 @@ second_pick AS (
     )
     RETURNING item_id
 )
-SELECT item_id, portrait, data
+SELECT item_id, portrait, data, heads
 FROM album
 WHERE item_id IN (SELECT item_id FROM first_pick UNION SELECT item_id FROM second_pick)
 ORDER BY random()";
@@ -359,6 +400,14 @@ fn pick_album_records(db: &mut Db, now: i64) -> Result<Vec<AlbumRecord>, ServeEr
             data: row
                 .try_get(2)
                 .map_err(|e| ServeError::Internal(format!("{}: {e}", column(2))))?,
+            // Only decoration: a bad value costs the hats, not the picture.
+            heads: match row.try_get::<_, Json<Vec<hat::Head>>>(3) {
+                Ok(Json(heads)) => heads,
+                Err(e) => {
+                    log::warn!("ignoring heads that do not decode ({}): {e}", column(3));
+                    Vec::new()
+                }
+            },
         });
     }
     if records.is_empty() {
@@ -427,6 +476,25 @@ fn compose_frame(records: &[AlbumRecord]) -> Result<Vec<u8>, String> {
             records.len(),
             records.iter().filter(|r| r.portrait).count()
         )),
+    }
+}
+
+fn add_hats(record: &mut AlbumRecord) {
+    if record.heads.is_empty() {
+        return;
+    }
+    let width = if record.portrait {
+        EPD_WIDTH / 2
+    } else {
+        EPD_WIDTH
+    };
+    let skipped = hat::draw_hats(&mut record.data, width, EPD_HEIGHT, &record.heads);
+    if skipped > 0 {
+        log::warn!(
+            "album item {}: skipped {skipped} of {} hat(s)",
+            log_safe(&record.item_id),
+            record.heads.len()
+        );
     }
 }
 
@@ -568,6 +636,12 @@ fn serve_frame(request: &Request, cfg: &Config, db: &mut Db) -> Result<Vec<u8>, 
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         pick_album_records(db, now)?
     };
+    let mut records = records;
+    if cfg.santa_hats.active() {
+        for record in &mut records {
+            add_hats(record);
+        }
+    }
     let frame = compose_frame(&records).map_err(ServeError::Internal)?;
     let telemetry = telemetry_from_request(request, cfg);
     // Telemetry is best-effort: the frame still gets its picture if this fails.
