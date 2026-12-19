@@ -13,6 +13,8 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 4 # Wait 4 days after a release; security updates are not delayed
     open-pull-requests-limit: 5
     labels:
       - "dependencies"
